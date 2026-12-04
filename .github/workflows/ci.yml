@@ -163,4 +163,4 @@ jobs:
       - name: Verificar backend no ar
         run: |
           sleep 60
-          curl -fsS https://ecomerce-tdd-back-steel.vercel.app/api/health
+          curl -fsS https://ecomerce-tdd.vercel.app/api/health
