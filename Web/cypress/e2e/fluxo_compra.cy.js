@@ -1,6 +1,6 @@
 describe('Teste E2E - Fluxo Completo de Compra (Dev 5)', () => {
   it('Deve autenticar, adicionar um produto e concluir checkout com persistência no PostgreSQL', () => {
-    const apiUrl = Cypress.env('apiUrl') || 'http://localhost:8080/api';
+    const apiUrl = Cypress.expose('apiUrl') || 'http://localhost:8080/api';
     const email = `checkout-${Date.now()}@teste.com`;
     const nomeProduto = `Produto E2E ${Date.now()}`;
     const senha = 'senhaE2E123';

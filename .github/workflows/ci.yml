@@ -1,0 +1,166 @@
+name: CI/CD - E-Commerce
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: 1 - Build (backend e frontend)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17, cache: maven }
+      - name: Compilar backend
+        working-directory: Back
+        run: mvn -B -DskipTests package
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm, cache-dependency-path: Web/package-lock.json }
+      - name: Build frontend
+        working-directory: Web
+        run: npm ci && npm run build
+
+  unit-tests:
+    name: 2 - Testes unitários
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17, cache: maven }
+      - name: Rodar testes unitários
+        working-directory: Back
+        run: mvn -B test -Dtest='br/com/ecommerce/unit/**/*Test' -Dsurefire.failIfNoSpecifiedTests=false
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: surefire-unit
+          path: Back/target/surefire-reports
+
+  integration-tests:
+    name: 3 - Testes de integração + cobertura
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: ecommerce
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DB_URL: jdbc:postgresql://localhost:5432/ecommerce
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      RUN_POSTGRES_CHECKOUT_TESTS: "true"
+      CHECKOUT_TEST_DB_URL: jdbc:postgresql://localhost:5432/ecommerce
+      CHECKOUT_TEST_DB_USER: postgres
+      CHECKOUT_TEST_DB_PASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17, cache: maven }
+      - name: Rodar toda a suíte (unit + integração) com JaCoCo
+        working-directory: Back
+        run: mvn -B test
+      - name: Publicar relatório de cobertura
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jacoco-report
+          path: Back/target/site/jacoco
+      - name: Resumo de cobertura
+        if: always()
+        run: |
+          python3 - <<'EOF' >> $GITHUB_STEP_SUMMARY
+          import csv
+          rows = list(csv.DictReader(open('Back/target/site/jacoco/jacoco.csv')))
+          m = sum(int(r['INSTRUCTION_MISSED']) for r in rows)
+          c = sum(int(r['INSTRUCTION_COVERED']) for r in rows)
+          print(f"### Cobertura de instruções: {100*c/(m+c):.1f}%")
+          EOF
+
+  e2e-tests:
+    name: 4 - Testes E2E (Cypress)
+    needs: integration-tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: ecommerce
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DB_URL: jdbc:postgresql://localhost:5432/ecommerce
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17, cache: maven }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm, cache-dependency-path: Web/package-lock.json }
+      - name: Subir backend
+        working-directory: Back
+        run: |
+          mvn -B -DskipTests package dependency:copy-dependencies
+          nohup java -cp 'target/classes:target/dependency/*' br.com.ecommerce.EcommerceApplication > ../backend.log 2>&1 &
+      - name: Instalar e subir frontend
+        working-directory: Web
+        run: |
+          npm ci
+          nohup npm run dev -- --host 127.0.0.1 > ../frontend.log 2>&1 &
+      - name: Aguardar serviços
+        run: |
+          for i in $(seq 1 45); do
+            if curl -fs http://localhost:8080/api/health > /dev/null; then
+              echo "Backend OK"; break
+            fi
+            if [ "$i" = "45" ]; then
+              echo "::error::Backend não respondeu"
+              echo "----- backend.log -----"
+              cat backend.log
+              exit 1
+            fi
+            sleep 2
+          done
+          npx --yes wait-on -t 60000 http://localhost:3000
+      - name: Rodar Cypress
+        working-directory: Web
+        run: npx cypress run
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: logs-e2e
+          path: |
+            backend.log
+            frontend.log
+            Web/cypress/screenshots
+
+  deploy:
+    name: 5 - Deploy (Vercel)
+    needs: [build, unit-tests, integration-tests, e2e-tests]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy do backend
+        run: curl -fsS -X POST "${{ secrets.VERCEL_DEPLOY_HOOK_BACK }}"
+      - name: Deploy do frontend
+        run: curl -fsS -X POST "${{ secrets.VERCEL_DEPLOY_HOOK_WEB }}"
+      - name: Verificar backend no ar
+        run: |
+          sleep 60
+          curl -fsS https://ecomerce-tdd-back-steel.vercel.app/api/health
