@@ -124,7 +124,20 @@ jobs:
           npm ci
           nohup npm run dev -- --host 127.0.0.1 > ../frontend.log 2>&1 &
       - name: Aguardar serviços
-        run: npx --yes wait-on -t 90000 http://localhost:8080/api/health http://localhost:3000
+        run: |
+          for i in $(seq 1 45); do
+            if curl -fs http://localhost:8080/api/health > /dev/null; then
+              echo "Backend OK"; break
+            fi
+            if [ "$i" = "45" ]; then
+              echo "::error::Backend não respondeu"
+              echo "----- backend.log -----"
+              cat backend.log
+              exit 1
+            fi
+            sleep 2
+          done
+          npx --yes wait-on -t 60000 http://localhost:3000
       - name: Rodar Cypress
         working-directory: Web
         run: npx cypress run
