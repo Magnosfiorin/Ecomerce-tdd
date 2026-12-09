@@ -1,0 +1,235 @@
+name: CI/CD - E-Commerce
+
+on:
+  push:
+    branches: [main, homolog]
+  pull_request:
+    branches: [main, homolog]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Repete downloads do Maven Central quando ele responde 429 (Too Many Requests)
+  MAVEN_ARGS: >-
+    -Daether.connector.http.retryHandler.count=5
+    -Daether.connector.http.retryHandler.interval=10000
+
+jobs:
+  build:
+    name: 1 - Build (backend e frontend)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17, cache: maven }
+      - name: Compilar backend
+        working-directory: Back
+        run: mvn -B -DskipTests package
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm, cache-dependency-path: Web/package-lock.json }
+      - name: Build frontend
+        working-directory: Web
+        run: npm ci && npm run build
+
+  unit-tests:
+    name: 2 - Testes unitários
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17, cache: maven }
+      - name: Rodar testes unitários
+        working-directory: Back
+        run: mvn -B test -Dtest='br/com/ecommerce/unit/**/*Test' -Dsurefire.failIfNoSpecifiedTests=false
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: surefire-unit
+          path: Back/target/surefire-reports
+
+  integration-tests:
+    name: 3 - Testes de integração (PostgreSQL)
+    needs: build
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: ecommerce
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DB_URL: jdbc:postgresql://localhost:5432/ecommerce
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      RUN_POSTGRES_CHECKOUT_TESTS: "true"
+      CHECKOUT_TEST_DB_URL: jdbc:postgresql://localhost:5432/ecommerce
+      CHECKOUT_TEST_DB_USER: postgres
+      CHECKOUT_TEST_DB_PASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17, cache: maven }
+      - name: Rodar testes de integração
+        working-directory: Back
+        run: mvn -B test -Dtest='br/com/ecommerce/integration/**/*Test,br/com/ecommerce/config/**/*Test' -Dsurefire.failIfNoSpecifiedTests=false
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: surefire-integration
+          path: Back/target/surefire-reports
+
+  coverage:
+    name: 4 - Cobertura de código (JaCoCo)
+    needs: [unit-tests, integration-tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: ecommerce
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DB_URL: jdbc:postgresql://localhost:5432/ecommerce
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      RUN_POSTGRES_CHECKOUT_TESTS: "true"
+      CHECKOUT_TEST_DB_URL: jdbc:postgresql://localhost:5432/ecommerce
+      CHECKOUT_TEST_DB_USER: postgres
+      CHECKOUT_TEST_DB_PASSWORD: postgres
+      # Mínimo de cobertura (instruções). Ajuste depois de ver o valor real do projeto.
+      MIN_COVERAGE: "30"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17, cache: maven }
+      - name: Rodar suíte completa com JaCoCo
+        working-directory: Back
+        run: mvn -B test
+      - name: Publicar relatório HTML
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jacoco-report
+          path: Back/target/site/jacoco
+      - name: Gerar resumo e validar cobertura mínima
+        run: |
+          python3 .github/scripts/coverage_summary.py Back/target/site/jacoco/jacoco.csv coverage.md || STATUS=$?
+          cat coverage.md >> "$GITHUB_STEP_SUMMARY"
+          exit ${STATUS:-0}
+      - name: Comentar cobertura no Pull Request
+        if: always() && github.event_name == 'pull_request' && hashFiles('coverage.md') != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('coverage.md', 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const previous = comments.find(c => c.body.includes('<!-- cobertura-jacoco -->'));
+            if (previous) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: previous.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+  e2e-tests:
+    name: 5 - Testes E2E (Cypress)
+    needs: [unit-tests, integration-tests]
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: ecommerce
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DB_URL: jdbc:postgresql://localhost:5432/ecommerce
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17, cache: maven }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm, cache-dependency-path: Web/package-lock.json }
+      - name: Subir backend
+        working-directory: Back
+        run: |
+          mvn -B -DskipTests package dependency:copy-dependencies
+          nohup java -cp 'target/classes:target/dependency/*' br.com.ecommerce.EcommerceApplication > ../backend.log 2>&1 &
+      - name: Instalar e subir frontend
+        working-directory: Web
+        run: |
+          npm ci
+          nohup npm run dev -- --host 127.0.0.1 > ../frontend.log 2>&1 &
+      - name: Aguardar serviços
+        run: |
+          for i in $(seq 1 45); do
+            if curl -fs http://localhost:8080/api/health > /dev/null; then
+              echo "Backend OK"; break
+            fi
+            if [ "$i" = "45" ]; then
+              echo "::error::Backend não respondeu"
+              echo "----- backend.log -----"
+              cat backend.log
+              exit 1
+            fi
+            sleep 2
+          done
+          npx --yes wait-on -t 60000 http://localhost:3000
+      - name: Rodar Cypress
+        working-directory: Web
+        run: npx cypress run
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: logs-e2e
+          path: |
+            backend.log
+            frontend.log
+            Web/cypress/screenshots
+
+  deploy:
+    name: 6 - Deploy (Vercel - produção)
+    needs: [build, unit-tests, integration-tests, coverage, e2e-tests]
+    # Só publica em produção quando o código chega na main (via PR vindo da homolog)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy do backend
+        run: curl -fsS -X POST "${{ secrets.VERCEL_DEPLOY_HOOK_BACK }}"
+      - name: Deploy do frontend
+        run: curl -fsS -X POST "${{ secrets.VERCEL_DEPLOY_HOOK_WEB }}"
+      - name: Verificar backend no ar (smoke test)
+        run: |
+          for i in $(seq 1 12); do
+            if curl -fsS https://ecomerce-tdd.vercel.app/api/health; then exit 0; fi
+            echo "Aguardando deploy... ($i/12)"; sleep 15
+          done
+          echo "::error::Backend não respondeu após o deploy"; exit 1
