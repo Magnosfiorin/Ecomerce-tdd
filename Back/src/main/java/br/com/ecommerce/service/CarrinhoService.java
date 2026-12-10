@@ -48,7 +48,7 @@ public class CarrinhoService {
             if (!produto.isDisponivel()) {
                 throw new CarrinhoException("O produto \"" + produto.getNome() + "\" está esgotado.");
             }
-            if (entrada.getValue() >= produto.getEstoque()) {
+            if (entrada.getValue() > produto.getEstoque()) {
                 throw new CarrinhoException("O produto \"" + produto.getNome() + "\" possui apenas "
                         + produto.getEstoque() + " unidade(s) em estoque.");
             }
