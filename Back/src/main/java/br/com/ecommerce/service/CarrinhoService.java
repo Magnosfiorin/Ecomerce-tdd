@@ -1,12 +1,12 @@
 package br.com.ecommerce.service;
 
-import br.com.ecommerce.model.ItemCheckout;
-import br.com.ecommerce.model.Produto;
-
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+
+import br.com.ecommerce.model.ItemCheckout;
+import br.com.ecommerce.model.Produto;
 
 /**
  * Servico de Carrinho (UC04): valida se os itens do carrinho cabem no estoque atual.
@@ -48,7 +48,7 @@ public class CarrinhoService {
             if (!produto.isDisponivel()) {
                 throw new CarrinhoException("O produto \"" + produto.getNome() + "\" está esgotado.");
             }
-            if (entrada.getValue() > produto.getEstoque()) {
+            if (entrada.getValue() >= produto.getEstoque()) {
                 throw new CarrinhoException("O produto \"" + produto.getNome() + "\" possui apenas "
                         + produto.getEstoque() + " unidade(s) em estoque.");
             }
